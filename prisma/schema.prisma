@@ -1,0 +1,81 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model VerificationOtp {
+  id        String           @id @default(uuid())
+  type      EVerificationOtp
+  otp       Int
+  createdAt DateTime         @default(now())
+  ownById   String
+  ownBy     User             @relation(fields: [ownById], references: [id], onDelete: Cascade)
+}
+
+enum EVerificationOtp {
+  createUser
+  forgotPassword
+  deleteUser
+  adminLogin
+}
+
+model User {
+  id              String            @id @unique @default(uuid())
+  name            String
+  email           String            @unique
+  password        String?
+  photoUrl        String?           @default("https://i.ibb.co.com/mJrrGf8/Whats-App-Image-2025-01-17-at-11-15-33-AM.jpg")
+  loginProvider   ELoginProvider    @default(normalEmail)
+  role            EUserRole         @default(USER)
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  isBlocked       Boolean           @default(false)
+  isVerified      Boolean           @default(false)
+  gId             String?           @unique
+  verificationOtp VerificationOtp[]
+  meetings        Meeting[]
+  participants    MeetingParticipant[]
+}
+
+enum ELoginProvider {
+  normalEmail
+  google
+  github
+  x
+  facebook
+}
+
+enum EUserRole {
+  ADMIN
+  USER
+  MODERATOR
+}
+
+model Meeting {
+  id          String   @id @unique @default(uuid())
+  roomId      String   @unique
+  title       String?
+  createdById String
+  createdBy   User     @relation(fields: [createdById], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  isActive    Boolean  @default(true)
+  
+  participants MeetingParticipant[]
+}
+
+model MeetingParticipant {
+  id        String   @id @unique @default(uuid())
+  meetingId String
+  meeting   Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  joinedAt  DateTime @default(now())
+  leftAt    DateTime?
+  
+  @@unique([meetingId, userId])
+}
