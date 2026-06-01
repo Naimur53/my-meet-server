@@ -6,24 +6,10 @@ import sendResponse from '../../../shared/sendResponse';
 import { MeetingService } from './meeting.service';
 import { IMeetingResponse } from './meeting.interface';
 
-const createMeeting = catchAsync(async (req: Request, res: Response) => {
-  const user = req.user as JwtPayload;
-  const result = await MeetingService.createMeeting({
-    ...req.body,
-    createdById: user.userId,
-  });
-  sendResponse<IMeetingResponse>(res, {
-    statusCode: httpStatus.CREATED,
-    success: true,
-    message: 'Meeting created successfully!',
-    data: result,
-  });
-});
-
 const joinMeeting = catchAsync(async (req: Request, res: Response) => {
   const user = req.user as JwtPayload;
   const result = await MeetingService.joinMeeting({
-    roomId: req.body.roomId,
+    officeRoomId: req.body.officeRoomId,
     userId: user.userId,
   });
   sendResponse<IMeetingResponse>(res, {
@@ -34,9 +20,18 @@ const joinMeeting = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
+const leaveMeeting = catchAsync(async (req: Request, res: Response) => {
+  const user = req.user as JwtPayload;
+  await MeetingService.leaveMeeting(req.body.meetingId, user.userId);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Left meeting successfully!',
+  });
+});
+
 const getMeetingByRoomId = catchAsync(async (req: Request, res: Response) => {
-  const { roomId } = req.params;
-  const result = await MeetingService.getMeetingByRoomId(roomId);
+  const result = await MeetingService.getMeetingByRoomId(req.params.roomId);
   sendResponse<IMeetingResponse>(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -45,20 +40,43 @@ const getMeetingByRoomId = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
-const getMyMeetings = catchAsync(async (req: Request, res: Response) => {
+const getMySessions = catchAsync(async (req: Request, res: Response) => {
   const user = req.user as JwtPayload;
-  const result = await MeetingService.getMyMeetings(user.userId);
+  const result = await MeetingService.getMySessions(user.userId);
   sendResponse<IMeetingResponse[]>(res, {
     statusCode: httpStatus.OK,
     success: true,
-    message: 'Meetings retrieved successfully!',
+    message: 'Sessions retrieved successfully!',
     data: result,
   });
 });
 
+const getRoomHistory = catchAsync(async (req: Request, res: Response) => {
+  const user = req.user as JwtPayload;
+  const result = await MeetingService.getRoomHistory(req.params.officeRoomId, user.userId);
+  sendResponse<IMeetingResponse[]>(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Room history retrieved successfully!',
+    data: result,
+  });
+});
+
+const endMeeting = catchAsync(async (req: Request, res: Response) => {
+  const user = req.user as JwtPayload;
+  await MeetingService.endMeeting(req.body.meetingId, user.userId);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Meeting ended successfully!',
+  });
+});
+
 export const MeetingController = {
-  createMeeting,
   joinMeeting,
+  leaveMeeting,
   getMeetingByRoomId,
-  getMyMeetings,
+  getMySessions,
+  getRoomHistory,
+  endMeeting,
 };

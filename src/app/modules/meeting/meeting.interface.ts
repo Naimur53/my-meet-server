@@ -4,16 +4,20 @@ export type IMeeting = Meeting;
 export type IMeetingParticipant = MeetingParticipant;
 
 export type ICreateMeeting = {
-  title?: string;
-  createdById: string;
+  officeRoomId: string;
 };
 
 export type IJoinMeeting = {
-  roomId: string;
+  officeRoomId: string;
   userId: string;
 };
 
 export type IMeetingResponse = Meeting & {
   participants: (MeetingParticipant & { user: Omit<User, 'password'> })[];
   createdBy: Omit<User, 'password'>;
+  officeRoom?: {
+    id: string;
+    name: string;
+    officeId: string;
+  } | null;
 };

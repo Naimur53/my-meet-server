@@ -1,7 +1,8 @@
+import { EOfficeMemberRole, EOfficeRoomType, Meeting } from '@prisma/client';
 import httpStatus from 'http-status';
 import ApiError from '../../../errors/ApiError';
 import prisma from '../../../shared/prisma';
-import { ICreateMeeting, IJoinMeeting, IMeetingResponse } from './meeting.interface';
+import { IJoinMeeting, IMeetingResponse } from './meeting.interface';
 
 const generateRoomId = (): string => {
   const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -12,47 +13,95 @@ const generateRoomId = (): string => {
   return result;
 };
 
-const createMeeting = async (payload: ICreateMeeting): Promise<IMeetingResponse> => {
-  const roomId = generateRoomId();
-  const meeting = await prisma.meeting.create({
-    data: {
-      roomId,
-      title: payload.title || 'Untitled Meeting',
-      createdById: payload.createdById,
-    },
-    include: {
-      createdBy: true,
-      participants: {
-        include: {
-          user: true,
-        },
-      },
-    },
+const ensureUniqueRoomId = async (): Promise<string> => {
+  let roomId = generateRoomId();
+  let existing = await prisma.meeting.findUnique({ where: { roomId } });
+  while (existing) {
+    roomId = generateRoomId();
+    existing = await prisma.meeting.findUnique({ where: { roomId } });
+  }
+  return roomId;
+};
+
+const hasRoomAccess = async (
+  officeRoomId: string,
+  userId: string,
+): Promise<{ officeId: string; canAccess: boolean; roomName: string }> => {
+  const room = await prisma.officeRoom.findUnique({
+    where: { id: officeRoomId },
   });
-  return meeting;
+
+  if (!room) {
+    throw new ApiError(httpStatus.NOT_FOUND, 'Room not found');
+  }
+
+  const membership = await prisma.officeMember.findUnique({
+    where: { officeId_userId: { officeId: room.officeId, userId } },
+  });
+
+  if (!membership) {
+    throw new ApiError(httpStatus.FORBIDDEN, 'You are not a member of this office');
+  }
+
+  // General and public rooms are accessible to all members
+  if (room.type === EOfficeRoomType.GENERAL || room.isPublic) {
+    return { officeId: room.officeId, canAccess: true, roomName: room.name };
+  }
+
+  // Check explicit access
+  const access = await prisma.officeRoomAccess.findUnique({
+    where: { roomId_userId: { roomId: officeRoomId, userId } },
+  });
+
+  const isAdminOrOwner =
+    membership.role === EOfficeMemberRole.OWNER || membership.role === EOfficeMemberRole.ADMIN;
+
+  return {
+    officeId: room.officeId,
+    canAccess: isAdminOrOwner || !!access,
+    roomName: room.name,
+  };
 };
 
 const joinMeeting = async (payload: IJoinMeeting): Promise<IMeetingResponse> => {
-  const meeting = await prisma.meeting.findUnique({
-    where: { roomId: payload.roomId },
+  const { canAccess, officeId } = await hasRoomAccess(payload.officeRoomId, payload.userId);
+
+  if (!canAccess) {
+    throw new ApiError(httpStatus.FORBIDDEN, 'You do not have access to this room');
+  }
+
+  // Find active meeting for this room, or create one
+  let meeting = await prisma.meeting.findFirst({
+    where: { officeRoomId: payload.officeRoomId, isActive: true },
     include: {
-      createdBy: true,
+      createdBy: { omit: { password: true } },
       participants: {
-        include: {
-          user: true,
-        },
+        include: { user: { omit: { password: true } } },
       },
+      officeRoom: { select: { id: true, name: true, officeId: true } },
     },
   });
 
   if (!meeting) {
-    throw new ApiError(httpStatus.NOT_FOUND, 'Meeting not found');
+    const roomId = await ensureUniqueRoomId();
+    meeting = await prisma.meeting.create({
+      data: {
+        roomId,
+        officeRoomId: payload.officeRoomId,
+        createdById: payload.userId,
+        title: 'Meeting',
+      },
+      include: {
+        createdBy: { omit: { password: true } },
+        participants: {
+          include: { user: { omit: { password: true } } },
+        },
+        officeRoom: { select: { id: true, name: true, officeId: true } },
+      },
+    });
   }
 
-  if (!meeting.isActive) {
-    throw new ApiError(httpStatus.BAD_REQUEST, 'Meeting has ended');
-  }
-
+  // Check if user already has an active participant record for this meeting
   const existingParticipant = meeting.participants.find(
     (p) => p.userId === payload.userId && !p.leftAt,
   );
@@ -66,15 +115,15 @@ const joinMeeting = async (payload: IJoinMeeting): Promise<IMeetingResponse> => 
     });
   }
 
+  // Re-fetch to include the new participant
   const updatedMeeting = await prisma.meeting.findUnique({
-    where: { roomId: payload.roomId },
+    where: { id: meeting.id },
     include: {
-      createdBy: true,
+      createdBy: { omit: { password: true } },
       participants: {
-        include: {
-          user: true,
-        },
+        include: { user: { omit: { password: true } } },
       },
+      officeRoom: { select: { id: true, name: true, officeId: true } },
     },
   });
 
@@ -85,16 +134,39 @@ const joinMeeting = async (payload: IJoinMeeting): Promise<IMeetingResponse> => 
   return updatedMeeting;
 };
 
+const leaveMeeting = async (meetingId: string, userId: string): Promise<void> => {
+  const participant = await prisma.meetingParticipant.findFirst({
+    where: {
+      meetingId,
+      userId,
+      leftAt: null,
+    },
+  });
+
+  if (!participant) return;
+
+  const joinedAt = participant.joinedAt;
+  const leftAt = new Date();
+  const durationSeconds = Math.floor((leftAt.getTime() - joinedAt.getTime()) / 1000);
+
+  await prisma.meetingParticipant.update({
+    where: { id: participant.id },
+    data: {
+      leftAt,
+      durationSeconds,
+    },
+  });
+};
+
 const getMeetingByRoomId = async (roomId: string): Promise<IMeetingResponse> => {
   const meeting = await prisma.meeting.findUnique({
     where: { roomId },
     include: {
-      createdBy: true,
+      createdBy: { omit: { password: true } },
       participants: {
-        include: {
-          user: true,
-        },
+        include: { user: { omit: { password: true } } },
       },
+      officeRoom: { select: { id: true, name: true, officeId: true } },
     },
   });
 
@@ -105,79 +177,103 @@ const getMeetingByRoomId = async (roomId: string): Promise<IMeetingResponse> => 
   return meeting;
 };
 
-const getMyMeetings = async (userId: string): Promise<IMeetingResponse[]> => {
+const getMySessions = async (userId: string): Promise<IMeetingResponse[]> => {
   const meetings = await prisma.meeting.findMany({
     where: {
-      OR: [
-        { createdById: userId },
-        {
-          participants: {
-            some: {
-              userId,
-            },
-          },
-        },
-      ],
-    },
-    include: {
-      createdBy: true,
       participants: {
-        include: {
-          user: true,
-        },
+        some: { userId },
       },
     },
-    orderBy: {
-      createdAt: 'desc',
+    include: {
+      createdBy: { omit: { password: true } },
+      participants: {
+        include: { user: { omit: { password: true } } },
+      },
+      officeRoom: { select: { id: true, name: true, officeId: true } },
     },
+    orderBy: { createdAt: 'desc' },
   });
 
   return meetings;
 };
 
-const leaveMeeting = async (roomId: string, userId: string): Promise<void> => {
-  const meeting = await prisma.meeting.findUnique({
-    where: { roomId },
+const getRoomHistory = async (
+  officeRoomId: string,
+  userId: string,
+): Promise<IMeetingResponse[]> => {
+  const { canAccess } = await hasRoomAccess(officeRoomId, userId);
+
+  if (!canAccess) {
+    throw new ApiError(httpStatus.FORBIDDEN, 'You do not have access to this room');
+  }
+
+  const meetings = await prisma.meeting.findMany({
+    where: { officeRoomId },
+    include: {
+      createdBy: { omit: { password: true } },
+      participants: {
+        include: { user: { omit: { password: true } } },
+      },
+      officeRoom: { select: { id: true, name: true, officeId: true } },
+    },
+    orderBy: { createdAt: 'desc' },
   });
 
-  if (!meeting) return;
-
-  await prisma.meetingParticipant.updateMany({
-    where: {
-      meetingId: meeting.id,
-      userId,
-      leftAt: null,
-    },
-    data: {
-      leftAt: new Date(),
-    },
-  });
+  return meetings;
 };
 
-const endMeeting = async (roomId: string, userId: string): Promise<void> => {
+const endMeeting = async (meetingId: string, userId: string): Promise<void> => {
   const meeting = await prisma.meeting.findUnique({
-    where: { roomId },
+    where: { id: meetingId },
+    include: { officeRoom: true },
   });
 
   if (!meeting) {
     throw new ApiError(httpStatus.NOT_FOUND, 'Meeting not found');
   }
 
-  if (meeting.createdById !== userId) {
-    throw new ApiError(httpStatus.FORBIDDEN, 'Only the host can end the meeting');
+  // Allow creator, office owner, or office admin to end
+  let canEnd = meeting.createdById === userId;
+
+  if (!canEnd && meeting.officeRoom) {
+    const membership = await prisma.officeMember.findUnique({
+      where: { officeId_userId: { officeId: meeting.officeRoom.officeId, userId } },
+    });
+    if (membership && (membership.role === EOfficeMemberRole.OWNER || membership.role === EOfficeMemberRole.ADMIN)) {
+      canEnd = true;
+    }
+  }
+
+  if (!canEnd) {
+    throw new ApiError(httpStatus.FORBIDDEN, 'You are not allowed to end this meeting');
+  }
+
+  // Mark all active participants as left
+  const activeParticipants = await prisma.meetingParticipant.findMany({
+    where: { meetingId, leftAt: null },
+  });
+
+  const now = new Date();
+  for (const p of activeParticipants) {
+    const durationSeconds = Math.floor((now.getTime() - p.joinedAt.getTime()) / 1000);
+    await prisma.meetingParticipant.update({
+      where: { id: p.id },
+      data: { leftAt: now, durationSeconds },
+    });
   }
 
   await prisma.meeting.update({
-    where: { roomId },
+    where: { id: meetingId },
     data: { isActive: false },
   });
 };
 
 export const MeetingService = {
-  createMeeting,
   joinMeeting,
-  getMeetingByRoomId,
-  getMyMeetings,
   leaveMeeting,
+  getMeetingByRoomId,
+  getMySessions,
+  getRoomHistory,
   endMeeting,
+  hasRoomAccess,
 };

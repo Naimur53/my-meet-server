@@ -36,9 +36,14 @@ model User {
   isBlocked       Boolean           @default(false)
   isVerified      Boolean           @default(false)
   gId             String?           @unique
-  verificationOtp VerificationOtp[]
-  meetings        Meeting[]
-  participants    MeetingParticipant[]
+
+  verificationOtp  VerificationOtp[]
+  meetings         Meeting[]         @relation("MeetingCreatedBy")
+  participants     MeetingParticipant[]
+  ownedOffices     Office[]          @relation("OfficeOwner")
+  officeMembers    OfficeMember[]
+  roomAccess       OfficeRoomAccess[]
+  dailyActivities  UserDailyActivity[]
 }
 
 enum ELoginProvider {
@@ -55,27 +60,109 @@ enum EUserRole {
   MODERATOR
 }
 
+model Office {
+  id        String   @id @unique @default(uuid())
+  name      String
+  logoUrl   String?
+  ownerId   String
+  owner     User     @relation("OfficeOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members   OfficeMember[]
+  rooms     OfficeRoom[]
+}
+
+model OfficeMember {
+  id        String           @id @unique @default(uuid())
+  officeId  String
+  office    Office           @relation(fields: [officeId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      EOfficeMemberRole @default(MEMBER)
+  createdAt DateTime         @default(now())
+
+  @@unique([officeId, userId])
+}
+
+enum EOfficeMemberRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+model OfficeRoom {
+  id               String             @id @unique @default(uuid())
+  officeId         String
+  office           Office             @relation(fields: [officeId], references: [id], onDelete: Cascade)
+  name             String
+  type             EOfficeRoomType    @default(CUSTOM)
+  isPublic         Boolean            @default(false)
+  clientLinkToken  String?            @unique
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  meetings         Meeting[]
+  accesses         OfficeRoomAccess[]
+  dailyActivities  UserDailyActivity[]
+
+  @@unique([officeId, name])
+}
+
+enum EOfficeRoomType {
+  GENERAL
+  CUSTOM
+  CLIENT_MEET
+}
+
+model OfficeRoomAccess {
+  id        String     @id @unique @default(uuid())
+  roomId    String
+  room      OfficeRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime   @default(now())
+
+  @@unique([roomId, userId])
+}
+
 model Meeting {
   id          String   @id @unique @default(uuid())
   roomId      String   @unique
   title       String?
   createdById String
-  createdBy   User     @relation(fields: [createdById], references: [id], onDelete: Cascade)
+  createdBy   User     @relation("MeetingCreatedBy", fields: [createdById], references: [id], onDelete: Cascade)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   isActive    Boolean  @default(true)
-  
+
+  officeRoomId String?
+  officeRoom   OfficeRoom? @relation(fields: [officeRoomId], references: [id], onDelete: SetNull)
   participants MeetingParticipant[]
 }
 
 model MeetingParticipant {
-  id        String   @id @unique @default(uuid())
-  meetingId String
-  meeting   Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade)
-  userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  joinedAt  DateTime @default(now())
-  leftAt    DateTime?
-  
-  @@unique([meetingId, userId])
+  id              String    @id @unique @default(uuid())
+  meetingId       String
+  meeting         Meeting   @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  joinedAt        DateTime  @default(now())
+  leftAt          DateTime?
+  durationSeconds Int?
+
+  @@unique([meetingId, userId, joinedAt])
+}
+
+model UserDailyActivity {
+  id           String      @id @unique @default(uuid())
+  userId       String
+  user         User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  officeId     String
+  roomId       String?
+  room         OfficeRoom? @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  date         DateTime    @db.Date
+  totalSeconds Int         @default(0)
+
+  @@unique([userId, officeId, roomId, date])
 }

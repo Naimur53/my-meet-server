@@ -3,6 +3,8 @@ import { Server as SocketIOServer, Socket } from 'socket.io';
 import { jwtHelpers } from '../helpers/jwtHelpers';
 import config from '../config';
 import { Secret } from 'jsonwebtoken';
+import prisma from '../shared/prisma';
+import { EOfficeMemberRole, EOfficeRoomType } from '@prisma/client';
 
 interface SocketUser {
   userId: string;
@@ -17,6 +19,7 @@ interface RoomParticipant {
   isCameraOn: boolean;
   isMicOn: boolean;
   isScreenSharing: boolean;
+  meetingId?: string;
 }
 
 const rooms = new Map<string, Map<string, RoomParticipant>>();
@@ -46,37 +49,124 @@ export const initializeSocket = (server: HttpServer): SocketIOServer => {
   io.on('connection', (socket: Socket) => {
     console.log(`User connected: ${socket.id}`);
 
-    socket.on('join-room', ({ roomId, user }: { roomId: string; user: SocketUser }) => {
-      socket.join(roomId);
+    socket.on('join-room', async ({ roomId, user }: { roomId: string; user: SocketUser }) => {
+      try {
+        // Find the meeting by its unique roomId (session code)
+        const meeting = await prisma.meeting.findUnique({
+          where: { roomId },
+          include: { officeRoom: true },
+        });
 
-      if (!rooms.has(roomId)) {
-        rooms.set(roomId, new Map());
+        if (!meeting) {
+          socket.emit('join-error', { message: 'Meeting not found' });
+          return;
+        }
+
+        if (!meeting.isActive) {
+          socket.emit('join-error', { message: 'Meeting has ended' });
+          return;
+        }
+
+        // Validate access to the office room
+        if (meeting.officeRoom) {
+          const membership = await prisma.officeMember.findUnique({
+            where: {
+              officeId_userId: {
+                officeId: meeting.officeRoom.officeId,
+                userId: user.userId,
+              },
+            },
+          });
+
+          if (!membership) {
+            socket.emit('join-error', { message: 'You are not a member of this office' });
+            return;
+          }
+
+          const isAdminOrOwner =
+            membership.role === EOfficeMemberRole.OWNER ||
+            membership.role === EOfficeMemberRole.ADMIN;
+
+          const room = meeting.officeRoom;
+          const isPublic = room.type === EOfficeRoomType.GENERAL || room.isPublic;
+
+          if (!isPublic && !isAdminOrOwner) {
+            const access = await prisma.officeRoomAccess.findUnique({
+              where: {
+                roomId_userId: {
+                  roomId: room.id,
+                  userId: user.userId,
+                },
+              },
+            });
+
+            if (!access) {
+              socket.emit('join-error', { message: 'You do not have access to this room' });
+              return;
+            }
+          }
+        }
+
+        socket.join(roomId);
+
+        if (!rooms.has(roomId)) {
+          rooms.set(roomId, new Map());
+        }
+
+        const room = rooms.get(roomId)!;
+        const participant: RoomParticipant = {
+          socketId: socket.id,
+          user,
+          isCameraOn: true,
+          isMicOn: true,
+          isScreenSharing: false,
+          meetingId: meeting.id,
+        };
+
+        room.set(socket.id, participant);
+
+        // Upsert MeetingParticipant record for tracking
+        const existingParticipant = await prisma.meetingParticipant.findFirst({
+          where: {
+            meetingId: meeting.id,
+            userId: user.userId,
+            leftAt: null,
+          },
+        });
+
+        if (!existingParticipant) {
+          await prisma.meetingParticipant.create({
+            data: {
+              meetingId: meeting.id,
+              userId: user.userId,
+              joinedAt: new Date(),
+            },
+          });
+        } else {
+          // Update joinedAt to now since they reconnected
+          await prisma.meetingParticipant.update({
+            where: { id: existingParticipant.id },
+            data: { joinedAt: new Date() },
+          });
+        }
+
+        // Notify other participants about the new user
+        socket.to(roomId).emit('user-joined', {
+          socketId: socket.id,
+          user,
+        });
+
+        // Send list of existing participants to the new user
+        const existingParticipants = Array.from(room.values()).filter(
+          (p) => p.socketId !== socket.id
+        );
+        socket.emit('existing-participants', existingParticipants);
+
+        console.log(`User ${user.name} joined room ${roomId}`);
+      } catch (error) {
+        console.error('Error in join-room:', error);
+        socket.emit('join-error', { message: 'Failed to join room' });
       }
-
-      const room = rooms.get(roomId)!;
-      const participant: RoomParticipant = {
-        socketId: socket.id,
-        user,
-        isCameraOn: true,
-        isMicOn: true,
-        isScreenSharing: false,
-      };
-
-      room.set(socket.id, participant);
-
-      // Notify other participants about the new user
-      socket.to(roomId).emit('user-joined', {
-        socketId: socket.id,
-        user,
-      });
-
-      // Send list of existing participants to the new user
-      const existingParticipants = Array.from(room.values()).filter(
-        (p) => p.socketId !== socket.id
-      );
-      socket.emit('existing-participants', existingParticipants);
-
-      console.log(`User ${user.name} joined room ${roomId}`);
     });
 
     // WebRTC signaling events
@@ -161,17 +251,7 @@ export const initializeSocket = (server: HttpServer): SocketIOServer => {
     // Handle disconnection
     socket.on('disconnect', () => {
       console.log(`User disconnected: ${socket.id}`);
-
-      rooms.forEach((room, roomId) => {
-        if (room.has(socket.id)) {
-          room.delete(socket.id);
-          socket.to(roomId).emit('user-left', { socketId: socket.id });
-
-          if (room.size === 0) {
-            rooms.delete(roomId);
-          }
-        }
-      });
+      handleLeave(socket);
     });
 
     socket.on('leave-room', ({ roomId }: { roomId: string }) => {
@@ -185,8 +265,136 @@ export const initializeSocket = (server: HttpServer): SocketIOServer => {
           rooms.delete(roomId);
         }
       }
+      handleLeave(socket, roomId);
     });
   });
+
+  async function handleLeave(socket: Socket, specificRoomId?: string) {
+    const socketUser = socket.data.user as SocketUser;
+    if (!socketUser) return;
+
+    const roomIdsToCheck = specificRoomId ? [specificRoomId] : Array.from(rooms.keys());
+
+    for (const roomId of roomIdsToCheck) {
+      const room = rooms.get(roomId);
+      if (!room) continue;
+      const participant = room.get(socket.id);
+      if (!participant || !participant.meetingId) continue;
+
+      const meetingId = participant.meetingId;
+      const userId = socketUser.userId;
+
+      try {
+        // Find active participant record and mark as left
+        const activeParticipant = await prisma.meetingParticipant.findFirst({
+          where: {
+            meetingId,
+            userId,
+            leftAt: null,
+          },
+        });
+
+        if (activeParticipant) {
+          const leftAt = new Date();
+          const durationSeconds = Math.floor(
+            (leftAt.getTime() - activeParticipant.joinedAt.getTime()) / 1000
+          );
+
+          await prisma.meetingParticipant.update({
+            where: { id: activeParticipant.id },
+            data: {
+              leftAt,
+              durationSeconds,
+            },
+          });
+
+          // Update daily activity
+          const meeting = await prisma.meeting.findUnique({
+            where: { id: meetingId },
+            include: { officeRoom: true },
+          });
+
+          if (meeting?.officeRoom) {
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+
+            await prisma.userDailyActivity.upsert({
+              where: {
+                userId_officeId_roomId_date: {
+                  userId,
+                  officeId: meeting.officeRoom.officeId,
+                  roomId: meeting.officeRoom.id,
+                  date: today,
+                },
+              },
+              update: {
+                totalSeconds: {
+                  increment: durationSeconds,
+                },
+              },
+              create: {
+                userId,
+                officeId: meeting.officeRoom.officeId,
+                roomId: meeting.officeRoom.id,
+                date: today,
+                totalSeconds: durationSeconds,
+              },
+            });
+
+            // Also update office-level total (roomId = null)
+            await prisma.userDailyActivity.upsert({
+              where: {
+                userId_officeId_roomId_date: {
+                  userId,
+                  officeId: meeting.officeRoom.officeId,
+                  roomId: null as any,
+                  date: today,
+                },
+              },
+              update: {
+                totalSeconds: {
+                  increment: durationSeconds,
+                },
+              },
+              create: {
+                userId,
+                officeId: meeting.officeRoom.officeId,
+                roomId: null as any,
+                date: today,
+                totalSeconds: durationSeconds,
+              },
+            });
+          }
+        }
+
+        // Check if any active participants remain in this meeting
+        const remainingActive = await prisma.meetingParticipant.count({
+          where: {
+            meetingId,
+            leftAt: null,
+          },
+        });
+
+        if (remainingActive === 0) {
+          await prisma.meeting.update({
+            where: { id: meetingId },
+            data: { isActive: false },
+          });
+        }
+      } catch (error) {
+        console.error('Error handling leave/disconnect:', error);
+      }
+
+      // Clean up in-memory state
+      if (room.has(socket.id)) {
+        room.delete(socket.id);
+        socket.to(roomId).emit('user-left', { socketId: socket.id });
+        if (room.size === 0) {
+          rooms.delete(roomId);
+        }
+      }
+    }
+  }
 
   return io;
 };
